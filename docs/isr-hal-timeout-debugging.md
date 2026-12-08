@@ -1,4 +1,4 @@
-﻿# STM32 中断内阻塞发送与 HAL 超时卡死：排查与使用指南
+# STM32 中断内阻塞发送与 HAL 超时卡死：排查与使用指南
 
 供机器人战队排查固件卡死、莫名重启和数据丢帧时使用。配套的 agent skill 位于 `.agents/skills/diagnose-isr-hal-timeouts/`：它让 agent 先算超时预算、再查 Tick 来源、然后才谈中断优先级，而不是看到 `HAL_UART_Transmit` 就判定死锁。
 
