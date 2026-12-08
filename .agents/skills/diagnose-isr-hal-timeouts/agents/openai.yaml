@@ -1,0 +1,4 @@
+interface:
+  display_name: "定位 ISR 与 HAL 超时卡死"
+  short_description: "检查中断优先级、Tick 与阻塞式 HAL 调用的死锁链"
+  default_prompt: "Use $diagnose-isr-hal-timeouts to trace this STM32 ISR stall and propose a safe fix."

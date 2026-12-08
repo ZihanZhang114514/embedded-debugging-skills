@@ -1,0 +1,16 @@
+---
+name: diagnose-isr-hal-timeouts
+description: Diagnose STM32 HAL calls that stall inside an interrupt, especially blocking transmit with HAL_GetTick timeout, ISR/Tick priority inversion, and FreeRTOS FromISR priority constraints. Use for intermittent peripheral lockups, frozen HAL timeout loops, or firmware that stops after entering an ISR.
+---
+
+# Diagnose ISR and HAL timeout stalls
+
+1. Find the first stalled call and its context. Trace the full call chain from IRQ handler or HAL callback through wrappers to `HAL_*_Transmit`, `HAL_*_Receive`, `HAL_Delay`, locks, and busy-wait loops. Record the exact API, timeout argument, IRQ name, and whether execution is inside an ISR (`IPSR` or debugger call stack).
+2. Inspect the *installed* HAL implementation for this MCU family/version. Identify its wait condition and whether the timeout path uses `HAL_GetTick()`, a counter, a hardware timer, or no timeout at all. Record whether `HAL_MAX_DELAY` or a zero timeout changes that path. Do not infer implementation from a function name.
+3. Find the actual HAL time base: SysTick, a TIM interrupt, or an overridden `HAL_GetTick`. Note whether FreeRTOS owns SysTick and whether the HAL tick is incremented independently. Inspect `HAL_InitTick`, NVIC setup, `HAL_IncTick`, and any time-base override.
+4. Read the configured and effective NVIC priorities for the peripheral IRQ and tick IRQ, including priority grouping and subpriority. On Cortex-M, smaller *preemption-priority* numbers have higher urgency. A tick IRQ with lower urgency cannot preempt an active peripheral ISR; if the HAL wait condition stays false, `HAL_GetTick()` stays unchanged and a finite timeout can never expire.
+5. Establish both conditions before diagnosing this mechanism: (a) the waiting code executes inside an ISR that prevents the HAL tick interrupt from running, and (b) the awaited hardware flag is not changing. If the flag changes autonomously, the blocking call can finish. Check other causes too: disabled interrupts, masked IRQs (`PRIMASK`/`BASEPRI`), peripheral state/lock, DMA completion, clock, wiring, and erroneous IRQ clearing.
+6. Choose a repair suited to the call chain: capture minimal data or event in the ISR, then schedule a task to transmit; use a suitable nonblocking IT/DMA path when supported. Handle buffers' lifetime, completion/error callbacks, queue pressure, and recovery. For FreeRTOS `...FromISR` APIs, verify the *calling IRQ priority* is permitted by `configMAX_SYSCALL_INTERRUPT_PRIORITY` / `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` and inspect the library's priority encoding. Never use ordinary task APIs inside the ISR. Moving to IT/DMA is not sufficient if code still waits for completion inside that ISR.
+7. Report a short evidence chain with file/line references: ISR entry → blocking call → HAL wait condition and timeout source → IRQ priorities → observed hardware flag. Label any missing part as a hypothesis. Provide a minimal patch or precise edits and a verification plan: reproduce a non-changing flag, observe tick progression outside ISR, confirm ISR returns promptly, verify transmission and error paths under load.
+
+For a worked example and diagnostic pitfalls, read [references/diagnostic-pattern.md](references/diagnostic-pattern.md).
