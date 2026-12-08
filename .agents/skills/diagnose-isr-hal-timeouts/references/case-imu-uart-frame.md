@@ -1,23 +1,15 @@
-# Worked case: 27-byte IMU frame on a 3 ms blocking UART transmit
+# Worked case: a 27-byte IMU frame, a 3 ms timeout, and a TIM6 HAL timebase
 
-## Provenance and evidence boundary
+## Provenance and evidence levels
 
-The function below was supplied by the team from `refer_code.c` (15 lines, 2026-12). It is reproduced verbatim except for line numbering added as a comment on the left.
+Two independent sources; keep them separate when you quote this case.
 
-**What this file proves on its own**
+| Level | Source | What it establishes |
+| --- | --- | --- |
+| A — file | `refer_code.c`, 15 lines, supplied by the team | the transmit function, its frame layout, `Size = 27`, `Timeout = 3`, discarded return value |
+| B — audited configuration | a STM32H7 CubeMX + FreeRTOS project in which this function was about to be called from a UART IDLE callback; configuration read from `stm32h7xx_hal_conf.h`, the `.ioc`, the driver and the RTOS config | the timebase, the IRQ priorities, the watchdog, the receive window, the companion link |
 
-- A 27-byte frame is built from `float acc[3]` + `float gyr[3]` and sent with one blocking `HAL_UART_Transmit(&huart10, tx_buf, 27, 3)`.
-- The timeout is **3 ms** for the whole call.
-- The return value is discarded.
-
-**What it does not prove**
-
-- Where the call is reached from — no IRQ handler, no caller, no `IPSR` evidence.
-- The UART baud rate and clock source.
-- The HAL version and therefore the exact wait loop.
-- Any NVIC configuration.
-
-The reporter's configuration — an EXTI ISR at preemption priority **5**, HAL `SysTick` at **15**, a 200 Hz IMU, and a UART link that saturates — is reporter-supplied input, not something this file shows. Re-verify it in the project before publishing a line-numbered root cause.
+Level A alone cannot prove a hang: it contains no caller, no IRQ and no priorities. Level B is what turns "this might hang" into "in *this* configuration the timeout is dead code". Neither level says the call ever shipped inside the ISR — it did not; the design was changed before merge. Do not report this as a production failure.
 
 ```c
  1  void imu_data_transmit_to_pc(float acc[3], float gyr[3])
@@ -37,19 +29,33 @@ The reporter's configuration — an EXTI ISR at preemption priority **5**, HAL `
 15  }
 ```
 
-Frame layout: `0xEF | acc[0..2] | gyr[0..2]` (24 payload bytes, little-endian IEEE-754) `| checksum(0xEF + payload) | 0xFE`. Bytes 27–29 of the 30-byte buffer are never sent.
+Frame layout: `0xEF | acc[0..2] | gyr[0..2]` (24 payload bytes, little-endian IEEE-754) `| checksum(0xEF + payload, low 8 bits) | 0xFE`. Bytes 27–29 of the 30-byte buffer are never sent.
+
+## Configuration that decided the case (level B)
+
+| Item | Value | Why it matters |
+| --- | --- | --- |
+| HAL timebase | TIM6 (`stm32h7xx_hal_timebase_tim.c`), `TICK_INT_PRIORITY = 15` | the clock that must advance for any timeout |
+| TIM6 IRQ priority | 15 | least urgent in a 4-bit scheme |
+| UART / DMA / FDCAN IRQ priority | 5 | the IMU receive callback runs here |
+| `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` | 5 | `...FromISR` is legal at priority 5, not at 4 or less |
+| IWDG | LSI ≈ 32 kHz, prescaler 4, reload 4095 → ≈ 512 ms; refreshed from a 1 ms task | a blocked ISR becomes a reset, not a freeze |
+| IMU link | 115200 8N1, `HAL_UARTEx_ReceiveToIdle_DMA`, binary frames 82 B at 100 Hz | 7.1 ms of every 10 ms is on the wire |
+| Companion-PC link | another 115200 UART, shared handle with a DMA reply path | polling and DMA sends contend on `gState` |
 
 ## Findings
 
 | # | Finding | Evidence | Severity |
 | --- | --- | --- | --- |
-| D1 | Blocking HAL call with a finite timeout on a path reached from a priority-5 ISR. The HAL wait compares `HAL_GetTick() - tickstart`; `SysTick` at priority 15 cannot preempt the ISR, so the clock freezes and the loop cannot exit. | line 14 plus the reporter's ISR/priority configuration and the installed HAL source | blocker (when confirmed) |
-| D2 | 3 ms is not a safe timeout for 27 bytes even outside an ISR: 2.34 ms of pure wire time at 115200 leaves 0.66 ms for ISR latency and in-flight frames, and the call cannot succeed at ≤57600. | arithmetic, table below | high |
-| D3 | `HAL_UART_Transmit` returns `HAL_OK` / `HAL_BUSY` / `HAL_TIMEOUT`; the result is discarded, so a busy handle drops a frame silently. | line 14 | high |
-| D4 | 27 bytes at 115200 takes 2.34 ms, so the link tops out near 427 frames/s. A 200 Hz IMU plus retries and any other traffic on `huart10` can exceed that and produce `HAL_BUSY` drops. | arithmetic | medium |
-| D5 | The checksum detects corruption but not loss; there is no sequence counter, so the PC side cannot tell that a frame is missing. | lines 8–13 | medium |
-| D6 | The payload is a raw `float` dump: it assumes IEEE-754 little-endian on both ends and a receiver that knows the 27-byte layout. Any compiler/ABI or endianness change silently breaks the decoder. | lines 6–7 | low |
-| D7 | If someone "fixes" it by switching to `_IT`/`_DMA` without changing line 3, the local `tx_buf` becomes a dangling pointer the DMA transmits later. | line 3 + the obvious next patch | warning |
+| D1 | A blocking send inside the IMU IDLE callback (priority 5) can never time out: `HAL_GetTick()` is frozen because TIM6 (priority 15) cannot preempt. A stalled `TC` flag becomes an infinite loop, and IWDG resets the board after ≈ 512 ms. | level B priorities + HAL wait loop | blocker |
+| D2 | 3 ms is not a safe timeout for 27 bytes even outside an ISR: 2.34 ms of wire time at 115200 leaves 0.66 ms, and the call cannot succeed at ≤57600. | arithmetic | high |
+| D3 | `HAL_UART_Transmit` returns `HAL_OK` / `HAL_BUSY` / `HAL_TIMEOUT`; the result is discarded, so a busy or slow link drops a frame silently. | line 14 | high |
+| D4 | The frame rate saturates the receive window. Binary mode keeps 7.1 ms of each 10 ms period busy, so the driver's DMA re-arm gap is only 2.9 ms; a blocking send inside the callback eats the entire gap and the next frame loses its header. | link arithmetic + driver re-arms at the end of the callback | medium |
+| D5 | The checksum detects corruption but not loss; there is no sequence counter, so the PC side cannot tell a frame is missing. | lines 8–13 | medium |
+| D6 | The payload is a raw `float` dump: it assumes IEEE-754 little-endian on both ends and a receiver that knows the 27-byte layout. | lines 6–7 | low |
+| D7 | Handing `tx_buf` to an `_IT`/`_DMA` send without making it `static` dangles the buffer at function return. | line 3 plus the obvious next patch | warning |
+| D8 | Field validity is mode-dependent. In this driver's Modbus mode the acceleration registers are never polled, so `acc[]` keeps its initial value while `gyr[]` updates. Forwarding the frame blindly publishes zeros with no error. | driver field table, 485/Modbus mode | medium |
+| D9 | The frame's own `0xEF`/`0xFE` bytes occur inside the 24-byte payload with ≈ 17% probability (`1 - (254/256)^24`). A receiver that scans for `0xFE` instead of reading 27 fixed bytes will desynchronise. | frame arithmetic | low (PC side) |
 
 ## Timeout budget (27 bytes, 8N1 = 10 bits/byte)
 
@@ -63,94 +69,101 @@ Frame layout: `0xEF | acc[0..2] | gyr[0..2]` (24 payload bytes, little-endian IE
 | 460800 | 0.59 ms | yes, but still wrong inside an ISR |
 | 921600 | 0.29 ms | yes, but still wrong inside an ISR |
 
-Conclusion to report even before touching NVIC: **the timeout is under-budget at any baud ≤ 115200**, and at 115200 it is inside the noise floor of a bus with other traffic. Fixing the priority inversion alone would leave a second, intermittent failure in place.
+Report this table even when the priority inversion is already confirmed: **the timeout is under-budget at any baud ≤ 115200**, so fixing the interrupt placement alone would leave a second, intermittent failure in place.
 
-## How the freeze develops
+## Why the timeout is dead code here
 
-1. EXTI (priority 5) fires and reaches `imu_data_transmit_to_pc`.
-2. `HAL_UART_Transmit` takes `tickstart = HAL_GetTick()`, then waits for `TXE` per byte and finally for `TC`.
-3. While the ISR runs, `SysTick` (priority 15) is pending but cannot preempt.
-4. If `TC` does not arrive — wrong baud, half-duplex/RS-485 direction, error state, or simply 2.34 ms already spent and 0.66 ms of margin consumed by the ISR's own latency — the elapsed-tick check never becomes true.
-5. The ISR never returns. Every lower-priority interrupt and the main loop stop; if FreeRTOS is running, the tick also stops and the whole system looks "dead but powered".
+1. The IMU IDLE event fires; HAL has already stopped the receive DMA and calls `HAL_UARTEx_RxEventCallback` → driver parse, in the USART2 ISR at priority 5.
+2. A proposed blocking send calls `HAL_UART_Transmit`, which writes `tickstart = HAL_GetTick()` and polls `TXE`/`TC`.
+3. `HAL_GetTick()` only advances in `TIM6_DAC_IRQHandler` at priority 15, which cannot preempt priority 5.
+4. `HAL_GetTick() - tickstart` is therefore 0 for the entire ISR, and the `Timeout = 3` never fires — the argument is decorative.
+5. If `TC` stalls (clock, baud, RS-485 direction, error state), the ISR never returns. Task-fed IWDG → reset after ≈ 512 ms. Symptom: "it randomly reboots", not "it hangs".
 
-## Fixes, least invasive first
+## The fix that was adopted
 
-### A. Minimal: keep the frame, remove the block (ISR-safe)
+Three parts, all in the style a CubeMX project can hold without rewriting the driver.
+
+**1. ISR side — publish a snapshot, never transmit.** At the end of the parse function, about 1 µs:
 
 ```c
-static uint8_t imu_tx_buf[30];              /* static: must outlive an async send */
+volatile uint8_t g_imu_tx_req = 0u;      /* 1 = new snapshot waiting */
+static float     s_imu_snap[6];          /* acc x/y/z, gyr x/y/z */
 
-void imu_data_transmit_to_pc(const float acc[3], const float gyr[3])
+static void imu_publish_snapshot(void)   /* called from the IDLE callback */
 {
-    imu_tx_buf[0] = 0xEF;
-    memcpy(&imu_tx_buf[1], acc, 3 * sizeof(float));
-    memcpy(&imu_tx_buf[13], gyr, 3 * sizeof(float));
-    imu_tx_buf[25] = 0;
-    for (int i = 0; i < 25; i++)
-        imu_tx_buf[25] += imu_tx_buf[i];
-    imu_tx_buf[26] = 0xFE;
+    s_imu_snap[0] = hi14.acc[0];  s_imu_snap[1] = hi14.acc[1];  s_imu_snap[2] = hi14.acc[2];
+    s_imu_snap[3] = hi14.gyro[0]; s_imu_snap[4] = hi14.gyro[1]; s_imu_snap[5] = hi14.gyro[2];
+    g_imu_tx_req  = 1u;                  /* no UART call here, ever */
+}
 
-    if (HAL_UART_Transmit_IT(&huart10, imu_tx_buf, 27) != HAL_OK)
-        imu_tx_drop_count++;                /* count drops, never retry in a loop */
+void imu_take_snapshot(float acc[3], float gyr[3])   /* caller owns the critical section */
+{
+    acc[0] = s_imu_snap[0]; acc[1] = s_imu_snap[1]; acc[2] = s_imu_snap[2];
+    gyr[0] = s_imu_snap[3]; gyr[1] = s_imu_snap[4]; gyr[2] = s_imu_snap[5];
 }
 ```
 
-`_IT` returns immediately, so the ISR exits. It still requires the handle to be idle: calling it while `gState == HAL_UART_STATE_BUSY_TX` returns `HAL_BUSY`, which is why the counter matters. The completion callback runs in the UART ISR — if it calls `...FromISR` APIs, that IRQ priority must satisfy `configMAX_SYSCALL_INTERRUPT_PRIORITY`.
-
-### B. Correct: hand the payload to a task
+**2. Task side — send, with a decimation and a busy guard.** The existing 2 ms task can carry it:
 
 ```c
-typedef struct { float acc[3]; float gyr[3]; } imu_frame_t;
+#define IMU_TX_DECIM 5u                  /* 100 Hz sample → 20 Hz frame */
 
-void imu_exti_handler(void)                 /* priority 5: allowed to use FromISR if configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY <= 5 */
+void app_gyro(void *argument)
 {
-    imu_frame_t f;
-    imu_read_raw(f.acc, f.gyr);             /* register reads only, no HAL wait */
-    if (xQueueSendFromISR(imu_q, &f, NULL) != pdTRUE)
-        imu_overflow_count++;
-}
-```
+    static uint32_t decim = 0u;
 
-The task owns framing, sequencing, and a double buffer for DMA:
-
-```c
-void imu_tx_task(void *arg)
-{
     for (;;)
     {
-        imu_frame_t f;
-        if (xQueueReceive(imu_q, &f, portMAX_DELAY) != pdTRUE)
-            continue;
-        uint8_t *buf = tx_pool_acquire();    /* freed in TxCpltCallback, not here */
-        if (buf == NULL)
-            continue;
-        imu_build_frame(buf, &f);            /* 0xEF, acc, gyr, checksum, 0xFE */
-        if (HAL_UART_Transmit_DMA(&huart10, buf, 27) != HAL_OK)
-            tx_pool_release(buf);
+        gyro_step();                     /* protocol state machine, unchanged */
+
+        if (g_imu_tx_req != 0u)
+        {
+            g_imu_tx_req = 0u;
+            if (++decim >= IMU_TX_DECIM)
+            {
+                float acc[3], gyr[3];
+                decim = 0u;
+
+                taskENTER_CRITICAL();    /* 6 floats, a few µs */
+                imu_take_snapshot(acc, gyr);
+                taskEXIT_CRITICAL();
+
+                /* shared with the DMA reply path: drop, do not wait */
+                if (huart10.gState == HAL_UART_STATE_READY)
+                {
+                    imu_data_transmit_to_pc(acc, gyr);
+                    imu_tx_ok_cnt++;
+                }
+                else
+                {
+                    imu_tx_drop_cnt++;
+                }
+            }
+        }
+        osDelay(2);
     }
 }
 ```
 
-Add a sequence byte if the PC must detect loss rather than corruption. At 200 Hz the 24-byte payload needs a baud rate with headroom: 27 bytes at 115200 is only 427 frames/s, so prefer 460800+ or drop to a binary bulk transfer.
+**3. Counters and a comment that survives the next maintainer.** `imu_tx_ok_cnt` / `imu_tx_drop_cnt` in live watch, plus a note at the function saying it is blocking and task-only, with the TIM6/priority reason. A comment is the cheapest regression test this project can afford.
 
-### C. If a blocking call must stay (outside an ISR only)
+### Residual risks in the adopted fix (state them, do not hide them)
 
-`Timeout_ms ≥ 2 × wire_time_ms + 2` — 7 ms for 27 bytes at 115200, 58 ms at 9600 — and check the return value on every call.
-
-### Rejected fixes
-
-- Raising the `SysTick`/HAL tick priority above the ISR: it breaks FreeRTOS tick assumptions and `FromISR` legality, and only masks the real defect.
-- Wrapping the call in `__disable_irq()`/critical section: it makes the tick freeze deterministic.
-- Retrying on `HAL_BUSY` inside the ISR: converts an intermittent drop into a busy-wait.
+- **3 ms is still under budget.** Preemption by priority-5 IRQs can push the elapsed time past 3 ms mid-frame, returning `HAL_TIMEOUT` with a partial frame on the wire. Prefer `Timeout ≥ 2 × wire_time + 2` (7 ms), or `_IT`/`DMA`.
+- **The flag is cleared before the copy.** An ISR that publishes between the clear and the `taskENTER_CRITICAL()` copy is silently dropped. Benign at 20 Hz, not at 100 Hz; a sequence counter removes it.
+- **`gState == READY` is a snapshot, not a reservation.** The DMA reply path can start between the test and the call; the `HAL_BUSY` branch and the drop counter cover it.
+- **One snapshot slot, 20 Hz output.** The PC side receives a decimated stream; document the rate, or the algorithm team will integrate it as if it were 100 Hz.
+- **D8 is untouched by this transport fix.** If the module runs in Modbus mode, the frame still carries zero acceleration.
 
 ## Verification plan
 
-1. Force the stuck condition (wrong baud or no peer) and confirm with the fix that the ISR returns instead of hanging.
+1. Force the stuck condition (wrong baud or no peer) and confirm the ISR returns instead of hanging; with the fix, the board must not reset.
 2. Confirm `HAL_GetTick()` advances while the fault is active — a breakpoint inside the fix must not show a frozen `uwTick`.
-3. Soak at the production frame rate for minutes; `imu_tx_drop_count` / `imu_overflow_count` must stay zero or be explained.
-4. Check the PC-side decoder against `D6`: same endianness, same layout, and confirm a deliberately corrupted frame is rejected by the checksum.
-5. Measure ISR entry-to-exit time with a GPIO toggle; a correct frame path should be a few microseconds, not milliseconds.
+3. Read the reset cause (`RCC->RSR`, `RCC_FLAG_IWDG1RST`) after a soak; an IWDG flag means an ISR still spins somewhere.
+4. Soak at production rate for minutes with a peer on the link; `imu_tx_drop_cnt` must stay 0 or be explained. Verify the checksum of every received frame and count sequence gaps.
+5. Measure ISR entry-to-exit with a GPIO toggle; the correct path is microseconds, not milliseconds.
+6. Check D8 in the deployed mode: print `acc[]` once and confirm it is not all zeros before telling the PC team the field is live.
 
 ## Transferable lesson
 
-Three independent defects shared one symptom line (D1, D2, D3). Any one of them alone produces intermittent data loss; D1 alone produces a full freeze. Diagnose by arithmetic and measured state, fix all three, and keep the numbers in the commit message so the next team can audit the timeout instead of rediscovering it.
+One visible symptom (data loss to the companion PC) had four independent causes: a dead timeout, an under-budget timeout, a receive window closed by the block, and a stale field. The deadlock was never shipped — it was prevented by reading the configuration and doing the arithmetic, which is far cheaper than debugging a 512 ms reset loop. Record the numbers, not just the conclusion: the next team's TIM6 priority will differ, and the reasoning must survive without you.

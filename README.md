@@ -8,15 +8,17 @@
 
 | 主题 | Agent skill（英文指令） | 人类文档（中文） |
 | --- | --- | --- |
-| ISR 内阻塞发送导致 HAL Tick 冻结、整机卡死 | [diagnose-isr-hal-timeouts](.agents/skills/diagnose-isr-hal-timeouts/SKILL.md) | [排查与使用指南](docs/isr-hal-timeout-debugging.md) |
+| ISR 内阻塞发送导致 HAL Tick 冻结、整机卡死或反复重启 | [diagnose-isr-hal-timeouts](.agents/skills/diagnose-isr-hal-timeouts/SKILL.md) | [排查与使用指南](docs/isr-hal-timeout-debugging.md) |
 
 skill 自带的按需参考资料：
 
 | 文件 | 什么时候会被加载 |
 | --- | --- |
-| [诊断模式与探针表](.agents/skills/diagnose-isr-hal-timeouts/references/diagnostic-pattern.md) | 需要按外设查"标志为什么不变"时 |
-| [案例：27 字节 IMU 帧 / 3 ms 超时](.agents/skills/diagnose-isr-hal-timeouts/references/case-imu-uart-frame.md) | 遇到 UART 阻塞发送、需要对照真实代码时 |
+| [诊断模式与探针表](.agents/skills/diagnose-isr-hal-timeouts/references/diagnostic-pattern.md) | 需要按外设查"标志为什么不变"、时基映射、看门狗与接收窗口时 |
+| [案例：27 字节 IMU 帧 / 3 ms 超时](.agents/skills/diagnose-isr-hal-timeouts/references/case-imu-uart-frame.md) | 遇到 UART 阻塞发送，需要对照真实代码与已复核的工程配置时 |
 | [固件评审清单](.agents/skills/diagnose-isr-hal-timeouts/references/review-checklist.md) | 不查故障、只想先做一轮代码审查时 |
+
+每个案例标注**证据级别**：A 级是逐行核对过的代码，B 级是核对过的工程配置（优先级、时基、看门狗、波特率）。没有 B 级证据的推论一律写成"假设"，不写成结论。
 
 ## 目录结构
 

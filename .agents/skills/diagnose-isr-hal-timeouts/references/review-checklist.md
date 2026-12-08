@@ -8,7 +8,10 @@ Use this when reviewing firmware rather than reproducing a hang. Triage, do not 
 rg -n "HAL_UART_(Transmit|Receive)\b|HAL_I2C_Master_(Transmit|Receive)\b|HAL_SPI_(Transmit|Receive)\b|HAL_Delay|HAL_GetTick\(" --glob '!**/Drivers/**'
 rg -n "while\s*\(\s*!?\s*__HAL_.*GET_FLAG|LL_[A-Z0-9_]*IsActiveFlag" --glob '!**/Drivers/**'
 rg -n "_Callback\s*\(|_IRQHandler\s*\(" --glob '!**/Drivers/**'
-rg -n "configMAX_SYSCALL_INTERRUPT_PRIORITY|configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY|TICK_INT_PRIORITY|NVIC_PRIORITYGROUP" 
+rg -n "configMAX_SYSCALL_INTERRUPT_PRIORITY|configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY|TICK_INT_PRIORITY|NVIC_PRIORITYGROUP"
+rg -n "TICK_INT_PRIORITY|HAL_InitTick|hal_timebase_tim" 
+rg -n "HAL_IWDG_Refresh|HAL_IWDG_Init|IWDG_PRESCALER|IWDG_RELOAD|RCC_FLAG_IWDG"
+rg -n "ReceiveToIdle|RxEventCallback|HAL_UART_Transmit_DMA|gState"
 ```
 
 `Drivers/` hits are the HAL itself — exclude them from the "call sites" list but keep the version in mind for the wait-loop check.
@@ -24,10 +27,13 @@ rg -n "configMAX_SYSCALL_INTERRUPT_PRIORITY|configLIBRARY_MAX_SYSCALL_INTERRUPT_
 
 ## 3. Priority and tick sanity
 
-- HAL tick IRQ priority vs. the highest-priority ISR that calls a HAL wait: if the tick is numerically larger (less urgent), every such ISR can freeze it.
+- Which timer advances the HAL clock: SysTick, TIM6/TIM7 (`stm32xx_hal_timebase_tim.c`), or an RTOS tick with a `HAL_GetTick` override? What `TICK_INT_PRIORITY` is programmed?
+- A timebase at 15 with communication IRQs at 5 (the CubeMX default shape) means every blocking HAL call in those IRQs runs with a frozen clock. Flag each such call site, not just the one that is currently stuck.
 - FreeRTOS: any `...FromISR` call site must run at a priority numerically ≥ `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`.
 - Priority grouping: `NVIC_PRIORITYGROUP_0` means no preemption at all; a stale `.ioc` can change this silently.
 - `__disable_irq()` / `taskENTER_CRITICAL()` regions that wrap a wait or a long loop.
+- Watchdog: where is `HAL_IWDG_Refresh` called, how long is the period, and is the reset cause logged at boot? A task-fed watchdog turns "hangs" into "reboots".
+- IDLE-based receive: confirm the driver re-arms DMA at the end of `RxEventCallback`, and compare the callback's worst-case duration with `1/rate - frame_time`.
 
 ## 4. Buffer and lifetime checks for the "obvious" fix
 
