@@ -84,6 +84,16 @@ Report which experiment you ran and its result. A hypothesis is not a cause unti
 5. Do not "fix" it by raising the timebase priority, wrapping the call in `__disable_irq()`, or retrying in a tight loop. Those hide the defect and can break the RTOS tick, `FromISR` legality, or interrupt latency.
 6. The next bug you will introduce: handing a **local** buffer to `_IT`/`_DMA` — it dies at function return and garbage is transmitted later. Verify before recommending the switch.
 
+### Keep the CubeMX source of truth in sync
+
+Any repair that touches what CubeMX generates — NVIC priorities, peripheral enable/clock/pins, the HAL timebase, task creation, or a `FreeRTOSConfig.h` value such as `configMAX_SYSCALL_INTERRUPT_PRIORITY`, heap size, or tick rate — must be mirrored into the project's `.ioc`. Otherwise the next "Generate Code" quietly reverts the fix, the bug returns weeks later, and no diff explains why.
+
+- Locate it by searching the edited file's directory and every ancestor for `*.ioc`; CubeMX projects often keep it beside `MDK-ARM/`, `Core/`, or `CubeIDE/`, not next to the source you touched.
+- **Ask the user before editing the `.ioc`.** CubeMX may be open with in-memory state that will overwrite a hand edit, the file may be owned by someone else, and the owner may prefer to change it in the GUI. State which keys you intend to change and wait for approval.
+- If approved: back it up first, edit only the required keys, and leave the file internally consistent (flat `key=value`; the peripheral count, the IP list, and the init-function list must agree; never duplicate a key). Verify by reopening the project in CubeMX or by diffing a regeneration, not by eyeballing.
+
+See [references/cubemx-ioc-sync.md](references/cubemx-ioc-sync.md) for the code-change → `.ioc` key mapping and the consistency checks.
+
 ## 7. Report
 
 Five evidence lines, each a file:line or a measured value:
@@ -104,3 +114,4 @@ References, load only what the current step needs:
 - [references/diagnostic-pattern.md](references/diagnostic-pattern.md) — timebase maps, watchdog probes, receive re-arm window, per-peripheral cues.
 - [references/case-imu-uart-frame.md](references/case-imu-uart-frame.md) — worked 27-byte IMU frame on a TIM6 timebase, with the fix that was adopted.
 - [references/review-checklist.md](references/review-checklist.md) — repo-wide review mode: grep, triage, severity.
+- [references/cubemx-ioc-sync.md](references/cubemx-ioc-sync.md) — mirror a fix into the `.ioc` (ask the user first) and verify it survives regeneration.

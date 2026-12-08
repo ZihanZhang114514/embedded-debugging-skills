@@ -42,6 +42,13 @@ rg -n "ReceiveToIdle|RxEventCallback|HAL_UART_Transmit_DMA|gState"
 - Are error callbacks (`HAL_*_ErrorCallback`, overrun, NACK) implemented, or only the happy path?
 - Is there a timeout at the protocol level (sequence number, heartbeat), or only the 8-bit checksum that detects corruption but not loss?
 
+## 4.5. Generated-config consistency (CubeMX / RTOS)
+
+- If the patch changes an NVIC priority, enables a peripheral, moves the HAL timebase, or edits a generated `FreeRTOSConfig.h` value, is the corresponding `.ioc` key updated too? An unsynced `.ioc` is a scheduled regression on the next Generate Code.
+- Find the `.ioc` in the source's directory **or any ancestor**; CubeMX keeps it above `MDK-ARM/`, `Core/`, or `CubeIDE/`.
+- Never edit it silently: ask the user first, back it up, then keep the count/IP-list/init-function/NVIC lines mutually consistent.
+- Verify by regeneration, not by reading the diff alone.
+
 ## 5. Severity guide
 
 | Severity | Condition |

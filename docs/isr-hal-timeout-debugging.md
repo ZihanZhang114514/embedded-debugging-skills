@@ -1,4 +1,4 @@
-# STM32 中断内阻塞发送与 HAL 超时卡死：排查与使用指南
+﻿# STM32 中断内阻塞发送与 HAL 超时卡死：排查与使用指南
 
 供机器人战队排查固件卡死、莫名重启和数据丢帧时使用。配套的 agent skill 位于 `.agents/skills/diagnose-isr-hal-timeouts/`：它让 agent 先算超时预算、再查 Tick 来源、然后才谈中断优先级，而不是看到 `HAL_UART_Transmit` 就判定死锁。
 
@@ -192,7 +192,36 @@ void app_gyro(void *argument)
 
 在 `imu_data_transmit_to_pc` 的注释里写清三件事：**这个函数会阻塞**、**只能在任务里调用**、**原因（TIM6 优先级 15，USART2 中断优先级 5，Tick 不递增）**。再留 `imu_tx_ok_cnt` / `imu_tx_drop_cnt` 两个计数器在 Live Watch 里看。一段好注释比一条没测过的规范有用。
 
-## 6. 这套修复的残留风险（要写清，不要藏）
+## 6. 改了代码，还要改 `.ioc`
+
+CubeMX 工程只有一个真相源：**`.ioc`**。改生成出来的代码而不改它，下一次点 "Generate Code" 会静默把修好的东西还原——中断优先级、使能的外设、HAL 时基、`FreeRTOSConfig.h` 里的 `configMAX_SYSCALL_INTERRUPT_PRIORITY` / 堆大小 / tick 频率，全都在列。这类回归最阴的地方是**几周后才复现，而且 diff 里什么都看不到**。
+
+| 你改了什么 | `.ioc` 里对应的位置（不同版本 key 名略有差异） |
+| --- | --- |
+| 使能/关闭外设 | `Mcu.IPNb` 计数、`Mcu.IPx` 列表、`ProjectManager.functionlistsort` 里的 `MX_<IP>_Init` |
+| 改中断抢占优先级 | `NVIC.<IRQn>=true:<prio>:<subprio>:…`（冒号可能被转义成 `\:`） |
+| 换 HAL 时基（SysTick ↔ TIM6/TIM7） | `TIM6`/`TIM7` 段 + `NVIC.TIM6_DAC_IRQn`；`TICK_INT_PRIORITY` 会写进 `stm32xx_hal_conf.h` |
+| 挪引脚 / 复用功能 / GPIO 标签 | `Pin.<port><pin>.Signal`、`Pin.<port><pin>.GPIO_Label` |
+| 新建/删除 RTOS 任务、改堆、改 tick、改 syscall 优先级 | `FREERTOS.*` 一组 key，生成 `freertos.c` 和 `FreeRTOSConfig.h` |
+
+**动 `.ioc` 之前必须先问 user**，不要在没人同意的情况下自己改。原因很实际：
+
+- CubeMX 可能正开着，工程状态在内存里，它一保存就把你的手改覆盖掉；
+- 文件可能有人在改，或属于别人负责的工程；
+- 它是扁平 `key=value` 格式，写坏一行可能让工程直接打不开。
+
+问的时候说清"准备改哪几个 key、为什么"，等确认。
+
+**找文件**：从被改源码所在目录**逐级往上**找 `*.ioc`，不是只看工程根目录。CubeMX 工程常把它放在 `MDK-ARM/`、`Core/`、`CubeIDE/` 的同一级或上一级：
+
+```powershell
+$dir = "D:\path\to\edited\dir"
+while ($dir) { Get-ChildItem $dir -Filter *.ioc -File -ErrorAction SilentlyContinue; $dir = Split-Path $dir -Parent }
+```
+
+**改完怎么验**：先备份（`R1.ioc.bak-日期`）→ 只动必要的 key → 保证"外设计数 = IP 列表条数、每个新外设都在初始化函数列表里、每条 `NVIC.*` 和 C 代码里的优先级一致、没有重复 key" → **用 CubeMX 重新生成一次（或 diff 生成结果）来验证**，不要只凭"看起来对"。如果 user 说"我在 CubeMX 里改"，就把它记成待办，别自己动——**没同步的 `.ioc` 就是一颗定时回归炸弹**。
+
+## 7. 这套修复的残留风险（要写清，不要藏）
 
 - **3 ms 仍然是欠预算的。** 任务里也会被优先级 5 的中断抢占，累计超过 0.66 ms 就可能在中途返回 `HAL_TIMEOUT`，总线上留下半截帧。建议 `Timeout ≥ 2×帧时间+2`（115200 下取 7 ms），或直接上 `_IT`/`DMA`。
 - **标志清得太早。** 先 `g_imu_tx_req = 0` 再进临界区拷贝：ISR 在两者之间发布的一帧会被丢掉。20 Hz 下影响很小，100 Hz 下需要序号或双缓冲。
@@ -200,7 +229,7 @@ void app_gyro(void *argument)
 - **只有一个快照槽、只发 20 Hz。** 上位机拿到的是降采样数据，必须写进协议文档，否则算法同学会按 100 Hz 去积分。
 - **D8 没被这个修复解决。** 模块跑 Modbus 时，帧里仍然是 0 加速度。
 
-## 7. 验证清单
+## 8. 验证清单
 
 1. 人为制造"标志不变"（错波特率、拔线），确认修复后**不重启**、ISR 正常返回。
 2. 故障期间看 `uwTick` 是否仍在递增——修好后断点处 Tick 不应冻结。
@@ -209,7 +238,7 @@ void app_gyro(void *argument)
 5. 用 GPIO 翻转测量 ISR 进出时间：正确实现是微秒级，不是毫秒级。
 6. 在**实际运行模式**下打印一次 `acc[]`，确认 D8 不是恒 0。
 
-## 8. 常见误判
+## 9. 常见误判
 
 - **"用了 `HAL_UART_Transmit` 就会死锁"**：不对。标志自变时调用会正常返回。
 - **"我给了 3 ms 超时，所以安全"**：在 ISR 里，Tick 不动 → 这个参数不起作用。**超时值不是保护，能递增的时基才是保护。**
@@ -219,7 +248,7 @@ void app_gyro(void *argument)
 - **"改成 `_IT`/`_DMA` 就完事"**：缓冲区若是栈上的局部数组，会变成新的内存错误（D7）。
 - **"丢帧只是带宽不够"**：先算接收窗口（3.2 节）。带宽够但窗口被阻塞吃干，一样丢。
 
-## 9. 怎么让 agent 用
+## 10. 怎么让 agent 用
 
 把整个 `.agents/skills/diagnose-isr-hal-timeouts/` 目录放进工程，在支持 skill 的 Codex / Claude Code / DeepSeek Harness 里说：
 
@@ -227,7 +256,7 @@ void app_gyro(void *argument)
 
 尽量同时提供：`stm32*_it.c`、外设驱动、`FreeRTOSConfig.h`、`.ioc`（或实际 NVIC 配置）、对应版本的 HAL 源码、`stm32*_hal_conf.h`（看 `TICK_INT_PRIORITY`）、能稳定复现的操作步骤。只有业务代码时，agent 应把缺失部分标为假设。
 
-## 10. 资料边界与贡献
+## 11. 资料边界与贡献
 
 本文的证据分两级，引用时请区分：
 
